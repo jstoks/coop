@@ -4,14 +4,16 @@ Short for co-operate. Heavy commands on one machine get in line instead of all
 running at once.
 
 ```sh
-coop mix test          # wait until nothing else is running, then go alone
-coop -n 3 mix test     # share: with 10 slots, up to three of these at once
-coop -p 2 mix test     # share: take half the slots, however many there are
+coop mix test          # take a quarter of the slots, the same as -p 4
+coop -p 2 mix test     # take half of them, however many there are
+coop -n 3 mix test     # take three
+coop -p 1 mix test     # wait until nothing else is running, then go alone
 coop --status          # who's running, who's waiting
 ```
 
 There's a fixed number of slots. A command waits, first come, first served, until
-the ones it asks for are free. Without `-n` or `-p` it asks for all of them.
+the ones it asks for are free. Without `-n` or `-p` it asks for a quarter of them
+(`-p 4`).
 
 `-p N` takes 1/N of the slots, rounded down but at least one, so N such commands
 fit at once when there are N slots or more. It's always a part of the total, also
@@ -65,7 +67,9 @@ ${coop:+"$coop" -n 3} mix test
   gets its turn.
 - When coop can't keep its line (an unwritable folder, say), it warns and runs the
   command anyway.
-- Don't run a dev server through it: it would hold its slots all day.
+- A dev server holds its slots for as long as it's up, so give it a small part,
+  such as `-p 10`. A `coop -p 1` can't start until it stops, and holds up everyone
+  who comes after it.
 
 ## Tests
 

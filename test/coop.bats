@@ -58,7 +58,7 @@ is_sleep() { [[ $(ps -o command= -p "$1") == "sleep 300" ]]; }
 
 @test "gives the command the number of slots" {
   run "$coop" sh -c 'echo $COOP_SLOTS/$COOP_TOTAL'
-  [ "$output" = 10/10 ]
+  [ "$output" = 2/10 ]
   run "$coop" -n 3 sh -c 'echo $COOP_SLOTS/$COOP_TOTAL'
   [ "$output" = 3/10 ]
   run "$coop" -n3 sh -c 'echo $COOP_SLOTS/$COOP_TOTAL'
@@ -123,7 +123,7 @@ is_sleep() { [[ $(ps -o command= -p "$1") == "sleep 300" ]]; }
 
 @test "a small command doesn't pass a big one that's waiting" {
   hold -n 5
-  "$coop" touch big 2>/dev/null 3>&- &
+  "$coop" -p 1 touch big 2>/dev/null 3>&- &
   eventually in_line 2
   "$coop" -n 1 sh -c 'test -e big && touch small' 2>err 3>&- &
   is_waiting err
@@ -144,9 +144,9 @@ is_sleep() { [[ $(ps -o command= -p "$1") == "sleep 300" ]]; }
 }
 
 @test "runs in the order they came" {
-  hold
+  hold -p 1
   for i in {1..8}; do
-    "$coop" sh -c "echo $i >>order" 2>/dev/null 3>&- &
+    "$coop" -p 1 sh -c "echo $i >>order" 2>/dev/null 3>&- &
     eventually in_line $((i + 1))
   done
   kill "$HOLDER"
@@ -155,7 +155,7 @@ is_sleep() { [[ $(ps -o command= -p "$1") == "sleep 300" ]]; }
 }
 
 @test "a killed command or waiter gives up its place" {
-  hold
+  hold -p 1
   holder=$HOLDER
   "$coop" touch waiter 2>/dev/null 3>&- &
   waiter=$!
@@ -169,7 +169,7 @@ is_sleep() { [[ $(ps -o command= -p "$1") == "sleep 300" ]]; }
 }
 
 @test "a waiter that's stopped leaves the line at once" {
-  hold
+  hold -p 1
   for signal in TERM:143 HUP:129; do
     "$coop" touch ran 2>/dev/null 3>&- &
     waiter=$!
@@ -184,7 +184,7 @@ is_sleep() { [[ $(ps -o command= -p "$1") == "sleep 300" ]]; }
 }
 
 @test "signals reach the command itself" {
-  hold
+  hold -p 1
   kill -TERM "$HOLDER"
   status=0
   wait "$HOLDER" || status=$?
@@ -209,7 +209,7 @@ is_sleep() { [[ $(ps -o command= -p "$1") == "sleep 300" ]]; }
 }
 
 @test "the time zone and language of a caller don't matter" {
-  TZ=Asia/Tokyo LC_ALL=fr_FR.UTF-8 hold
+  TZ=Asia/Tokyo LC_ALL=fr_FR.UTF-8 hold -p 1
   TZ=America/New_York "$coop" touch ran 2>err 3>&- &
   is_waiting err
   [ ! -e ran ]
@@ -218,11 +218,13 @@ is_sleep() { [[ $(ps -o command= -p "$1") == "sleep 300" ]]; }
 
 @test "a nested coop runs at once on the slots already held" {
   run "$coop" -n 4 "$coop" sh -c 'echo $COOP_SLOTS'
-  [ "$output" = 4 ]
+  [ "$output" = 2 ]
+  run "$coop" -n 1 "$coop" sh -c 'echo $COOP_SLOTS'
+  [ "$output" = 1 ]
   run "$coop" -n 4 "$coop" -n 8 sh -c 'echo $COOP_SLOTS'
   [ "$output" = 4 ]
-  run "$coop" -n 4 "$coop" -n 2 "$coop" sh -c 'echo $COOP_SLOTS'
-  [ "$output" = 2 ]
+  run "$coop" -n 8 "$coop" -n 1 "$coop" sh -c 'echo $COOP_SLOTS'
+  [ "$output" = 1 ]
   run "$coop" -n 4 "$coop" -p 2 sh -c 'echo $COOP_SLOTS'
   [ "$output" = 4 ]
   run "$coop" -n 4 "$coop" -p 5 sh -c 'echo $COOP_SLOTS'
@@ -230,7 +232,7 @@ is_sleep() { [[ $(ps -o command= -p "$1") == "sleep 300" ]]; }
 }
 
 @test "a nested coop doesn't wait behind others, or give the slots up" {
-  "$coop" sh -c "until [ -e go ]; do sleep 0.1; done; '$coop' touch nested; exec sleep 300" 3>&- &
+  "$coop" -p 1 sh -c "until [ -e go ]; do sleep 0.1; done; '$coop' touch nested; exec sleep 300" 3>&- &
   holder=$!
   eventually in_line 1
   "$coop" touch after 2>err 3>&- &
@@ -246,7 +248,7 @@ is_sleep() { [[ $(ps -o command= -p "$1") == "sleep 300" ]]; }
 @test "a ticket left in the environment by a command that ended isn't honored" {
   export COOP_TICKET COOP_SLOTS=10
   COOP_TICKET=$("$coop" sh -c 'echo $COOP_TICKET')
-  hold
+  hold -p 1
   "$coop" touch ran 2>err 3>&- &
   is_waiting err
   [ ! -e ran ]
@@ -256,14 +258,14 @@ is_sleep() { [[ $(ps -o command= -p "$1") == "sleep 300" ]]; }
   mkdir bin
   printf '#!/bin/sh\nexit 1\n' >bin/date
   chmod +x bin/date
-  PATH=$PWD/bin:$PATH hold
+  PATH=$PWD/bin:$PATH hold -p 1
   "$coop" touch ran 2>err 3>&- &
   is_waiting err
   [ ! -e ran ]
 }
 
 @test "waits again when someone clears the folder" {
-  hold
+  hold -p 1
   "$coop" touch ran 2>/dev/null 3>&- &
   eventually in_line 2
   rm -r "$XDG_STATE_HOME/coop"
@@ -271,7 +273,7 @@ is_sleep() { [[ $(ps -o command= -p "$1") == "sleep 300" ]]; }
 }
 
 @test "lowering the slots never leaves a waiter stuck" {
-  hold
+  hold -p 1
   "$coop" -n 8 touch ran 2>/dev/null 3>&- &
   eventually in_line 2
   slots 2
@@ -288,7 +290,7 @@ is_sleep() { [[ $(ps -o command= -p "$1") == "sleep 300" ]]; }
 }
 
 @test "a missing command fails at once, and one that can't start leaves the line" {
-  hold
+  hold -p 1
   run -127 "$coop" no-such-command
   kill "$HOLDER"
   printf '#!/no/such/interpreter\n' >broken
