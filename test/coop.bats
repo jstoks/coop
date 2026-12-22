@@ -225,6 +225,16 @@ is_sleep() { [[ $(ps -o command= -p "$1") == "sleep 300" ]]; }
   [ ! -e ran ]
 }
 
+@test "keeps its place when the machine can't tell the time" {
+  mkdir bin
+  printf '#!/bin/sh\nexit 1\n' >bin/date
+  chmod +x bin/date
+  PATH=$PWD/bin:$PATH hold
+  "$coop" touch ran 2>err 3>&- &
+  is_waiting err
+  [ ! -e ran ]
+}
+
 @test "waits again when someone clears the folder" {
   hold
   "$coop" touch ran 2>/dev/null 3>&- &

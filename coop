@@ -143,7 +143,12 @@ sweep() {
 
 # Writes a ticket whole or not at all.
 write_ticket() {
-  printf '%s\n' "$$" "$coop_start" "$coop_slots" "$(date +%s)" "${PWD//$'\n'/ }" "$coop_command" \
+  local now
+  # Only --status needs the time, so a machine too loaded to tell it doesn't cost
+  # the command its place.
+  now=$(date +%s 2>/dev/null)
+  [[ $now =~ ^[0-9]+$ ]] || now=0
+  printf '%s\n' "$$" "$coop_start" "$coop_slots" "$now" "${PWD//$'\n'/ }" "$coop_command" \
     2>/dev/null >"$coop_state/.new-$$" && mv -f "$coop_state/.new-$$" "$1" 2>/dev/null
 }
 
@@ -208,7 +213,11 @@ wait_turn() {
       behind+="${behind:+, }$coop_its_command (${coop_its_dir##*/})"
     done
     # With nobody ahead it goes even if it holds more than there now are.
-    if ((ahead == 0 || used + coop_slots <= coop_total)); then break; fi
+    if ((ahead == 0 || used + coop_slots <= coop_total)); then
+      # Cleared while it looked, which can make the line seem empty.
+      [[ -e $coop_ticket ]] || continue
+      break
+    fi
     if [[ $behind != "$said" ]]; then
       say "waiting for $coop_slots of $coop_total slots, behind $ahead: $behind"
       said=$behind
