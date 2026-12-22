@@ -1,0 +1,13 @@
+name: test
+on: push
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y bats parallel shellcheck
+      - run: shellcheck coop
+      - run: bats --jobs 4 test

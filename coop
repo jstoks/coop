@@ -1,0 +1,314 @@
+#!/usr/bin/env bash
+# Works on Bash 3.2, the one macOS ships. Its variables are named coop_*, since
+# assigning to a name the caller exported would change the command's environment.
+set -u
+
+usage() {
+  cat <<'EOF'
+Usage: coop [-n SLOTS] [--] command [args...]
+       coop --status
+       coop --help
+
+Waits in line, then runs the command. Everyone on this machine who wraps their
+heavy commands in coop takes turns, first come, first served.
+
+There's a fixed number of slots, and a command waits until the ones it asks for
+are free. Without -n it asks for all of them, so it runs alone. What a slot
+means is up to you: coop doesn't limit the CPU a command uses.
+
+  coop mix test          wait until nothing else is running, then go alone
+  coop -n 3 mix test     share: with 10 slots, up to three of these at once
+
+  -n, --slots N   take N slots. More than there are means all of them
+  --status        show what's running and what's waiting
+  -h, --help      show this help
+
+The command gets:
+  COOP_SLOTS      how many slots it has
+  COOP_TOTAL      how many there are
+  COOP_TICKET     its place in line, by which a coop inside it knows to run at
+                  once on the slots already held, whatever it asks for
+
+The number of slots is the number of cores, or the number in
+~/.config/coop/slots ($XDG_CONFIG_HOME). The line itself is kept in
+~/.local/state/coop ($XDG_STATE_HOME).
+
+coop becomes the command, so the exit code, signals, input and output are the
+command's own. Its slots are free once it ends, however it ends. When coop can't
+keep its line (an unwritable folder, say), it warns and runs the command anyway.
+
+Exits 2 for bad usage and 127 when there's no such command.
+EOF
+}
+
+say() { echo "coop: $*" >&2; }
+
+bad_usage() {
+  say "$*"
+  say "see coop --help"
+  exit 2
+}
+
+is_count() { [[ $1 =~ ^[1-9][0-9]{0,5}$ ]]; }
+
+# Sets coop_total.
+read_total() {
+  local value=""
+  if [[ -e $coop_config ]]; then
+    read -r value 2>/dev/null <"$coop_config"
+    if is_count "$value"; then
+      coop_total=$value
+      return
+    fi
+    [[ -n ${coop_warned-} ]] || say "$coop_config should hold a number of slots; using the number of cores"
+    coop_warned=1
+  fi
+  if [[ -z ${coop_cores-} ]]; then
+    coop_cores=$(getconf _NPROCESSORS_ONLN 2>/dev/null)
+    is_count "$coop_cores" || coop_cores=4
+  fi
+  coop_total=$coop_cores
+}
+
+# Prints "PID START" for each of the PIDs that's alive. The start tells a process
+# from a later one with the same PID. A zombie counts as dead, as it may never be
+# reaped.
+processes() {
+  local pid stat boot pids=""
+  if [[ -r /proc/self/stat ]]; then
+    # ps works the start out from the clock here, and can be a second off from
+    # one call to the next.
+    read -r boot 2>/dev/null </proc/sys/kernel/random/boot_id || boot=-
+    for pid in "$@"; do
+      stat=""
+      read -r -d '' stat 2>/dev/null <"/proc/$pid/stat"
+      [[ -n $stat ]] || continue
+      # The name before the last ")" can hold spaces and parentheses.
+      # shellcheck disable=SC2086
+      set -- ${stat##*) }
+      [[ $1 == [ZX] ]] || echo "$pid $boot:${20}"
+    done
+  else
+    for pid in "$@"; do
+      # Given one PID above the highest there can be, ps shows none of them.
+      ((${#pid} > 5)) || pids+=${pids:+,}$pid
+    done
+    # The caller's language and time zone would change how the start reads.
+    LC_ALL=C TZ=UTC0 ps -o pid=,stat=,lstart= -p "$pids" 2>/dev/null |
+      awk '$2 !~ /^Z/ { print $1, $3 "-" $4 "-" $5 "-" $6 "-" $7 }'
+  fi
+}
+
+# Sets coop_its_* from a ticket file, and fails when it's gone or isn't one.
+read_ticket() {
+  coop_its_pid="" coop_its_start="" coop_its_slots="" coop_its_since="" coop_its_dir="" coop_its_command=""
+  {
+    read -r coop_its_pid
+    read -r coop_its_start
+    read -r coop_its_slots
+    read -r coop_its_since
+    IFS= read -r coop_its_dir
+    IFS= read -r coop_its_command
+  } 2>/dev/null <"$1"
+  [[ $coop_its_pid =~ ^[0-9]+$ && -n $coop_its_start && $coop_its_since =~ ^[0-9]+$ ]] && is_count "$coop_its_slots"
+}
+
+# Sets coop_live to the given tickets whose process is alive, in the same order,
+# and removes the others. Fails when it can't tell which processes are alive.
+sweep() {
+  local file pids=$$ alive try
+  coop_live=()
+  for file in "$@"; do
+    if read_ticket "$file"; then pids+=" $coop_its_pid"; fi
+  done
+  # A loaded machine can fail to start ps, which mustn't let anyone jump the line.
+  for try in 1 2 3 4 5; do
+    # shellcheck disable=SC2086
+    alive=$'\n'$(processes $pids)$'\n'
+    [[ $alive != *$'\n'"$$ "* ]] || break
+    ((try < 5)) || return 1
+    sleep 0.2
+  done
+  for file in "$@"; do
+    [[ -f $file ]] || continue
+    # Tickets appear whole, so one that doesn't read was cut short by a power
+    # loss, or ended just now.
+    if read_ticket "$file" && [[ $alive == *$'\n'"$coop_its_pid $coop_its_start"$'\n'* ]]; then
+      coop_live+=("$file")
+    else
+      rm -f "$file"
+    fi
+  done
+}
+
+# Writes a ticket whole or not at all.
+write_ticket() {
+  printf '%s\n' "$$" "$coop_start" "$coop_slots" "$(date +%s)" "${PWD//$'\n'/ }" "$coop_command" \
+    2>/dev/null >"$coop_state/.new-$$" && mv -f "$coop_state/.new-$$" "$1" 2>/dev/null
+}
+
+leave() {
+  rm -f "$coop_state/.new-$$" "$coop_state/choosing/$$" ${coop_ticket:+"$coop_ticket"} 2>/dev/null
+}
+
+# Lamport's bakery algorithm, which needs no lock that a killed coop could leave
+# behind. A number is one more than the highest in line. Two coops can choose the
+# same one, and then the lower PID goes first, so nobody may look at the line
+# while another that could get a lower place is still choosing. The order of the
+# steps matters: mark, look, take, unmark, wait for the other marks.
+take_ticket() {
+  local file last=0 mark="$coop_state/choosing/$$"
+  write_ticket "$mark" || return 1
+  for file in "$coop_state"/line/[0-9]*-[0-9]*; do
+    [[ -e $file ]] || continue
+    file=${file##*/}
+    last=$((10#${file%%-*}))
+  done
+  coop_ticket=$(printf '%s/line/%012d-%010d' "$coop_state" $((last + 1)) $$)
+  write_ticket "$coop_ticket" || return 1
+  rm -f "$mark"
+  for file in "$coop_state"/choosing/[0-9]*; do
+    while [[ -e $file ]]; do
+      sweep "$file" || return 1
+      ((${#coop_live[@]})) || break
+      sleep 0.05
+    done
+  done
+}
+
+# Private, as a command line can hold a secret.
+make_folders() {
+  (umask 077 && mkdir -p "$coop_state/line" "$coop_state/choosing") 2>/dev/null
+}
+
+# Returns once this ticket and all those ahead of it fit in the slots. Fails when
+# the line can't be kept.
+wait_turn() {
+  local file ahead used behind said="" waited=$SECONDS
+  make_folders || return 1
+  coop_start=$(processes $$)
+  coop_start=${coop_start#* }
+  [[ -n $coop_start ]] || return 1
+  read_total
+  coop_slots=$((coop_wanted && coop_wanted < coop_total ? coop_wanted : coop_total))
+  take_ticket || return 1
+  while :; do
+    # Someone cleared the folder.
+    if [[ ! -e $coop_ticket ]]; then
+      make_folders
+      take_ticket || return 1
+    fi
+    sweep "$coop_state"/line/[0-9]*-[0-9]* || return 1
+    read_total
+    ahead=0 used=0 behind=""
+    for file in ${coop_live[@]+"${coop_live[@]}"}; do
+      [[ $file != "$coop_ticket" ]] || break
+      read_ticket "$file" || continue
+      ahead=$((ahead + 1)) used=$((used + coop_its_slots))
+      behind+="${behind:+, }$coop_its_command (${coop_its_dir##*/})"
+    done
+    # With nobody ahead it goes even if it holds more than there now are.
+    if ((ahead == 0 || used + coop_slots <= coop_total)); then break; fi
+    if [[ $behind != "$said" ]]; then
+      say "waiting for $coop_slots of $coop_total slots, behind $ahead: $behind"
+      said=$behind
+    fi
+    sleep 0.5
+  done
+  [[ -z $said ]] || say "going after $(age $((SECONDS - waited)))"
+}
+
+age() {
+  if (($1 < 60)); then
+    echo "${1}s"
+  elif (($1 < 3600)); then
+    echo "$(($1 / 60))m"
+  else
+    echo "$(($1 / 3600))h$(($1 % 3600 / 60))m"
+  fi
+}
+
+show_status() {
+  local file used=0 held=0 state=running now lines=""
+  read_total
+  sweep "$coop_state"/line/[0-9]*-[0-9]* || { say "can't list processes here"; exit 1; }
+  now=$(date +%s)
+  for file in ${coop_live[@]+"${coop_live[@]}"}; do
+    read_ticket "$file" || continue
+    used=$((used + coop_its_slots))
+    if ((used > coop_total && used > coop_its_slots)); then state=waiting; fi
+    [[ $state == waiting ]] || held=$used
+    lines+=$(printf '%-8s %5s %7s %7s  %s  (%s)' "$state" "$coop_its_slots" \
+      "$(age $((now - coop_its_since)))" "$coop_its_pid" "$coop_its_command" "$coop_its_dir")$'\n'
+  done
+  echo "$held of $coop_total slots in use"
+  [[ -z $lines ]] || printf '\n%-8s %5s %7s %7s  %s\n%s' STATE SLOTS AGE PID COMMAND "$lines"
+}
+
+coop_state=${XDG_STATE_HOME:-${HOME-}/.local/state}/coop
+coop_config=${XDG_CONFIG_HOME:-${HOME-}/.config}/coop/slots
+coop_ticket="" coop_live=()
+
+coop_wanted=0 # all of them
+while (($#)); do
+  case $1 in
+    -h | --help) usage; exit 0 ;;
+    --status)
+      (($# == 1)) || bad_usage "--status takes nothing else"
+      show_status
+      exit 0
+      ;;
+    -n | --slots)
+      is_count "${2-}" || bad_usage "$1 takes a number of slots, 1 or more"
+      coop_wanted=$2
+      shift
+      ;;
+    -n*)
+      is_count "${1#-n}" || bad_usage "-n takes a number of slots, 1 or more"
+      coop_wanted=${1#-n}
+      ;;
+    --) shift; break ;;
+    -*) bad_usage "no such option: $1" ;;
+    *) break ;;
+  esac
+  shift
+done
+(($#)) || bad_usage "which command?"
+# Now, and not after an hour in line.
+type -P -- "$1" >/dev/null || { say "$1: command not found"; exit 127; }
+
+# Whether this runs inside a command that has slots. A server started under coop
+# keeps COOP_TICKET after its slots are gone, so the ticket has to be live.
+inside() {
+  [[ -n ${COOP_TICKET-} && ${COOP_TICKET%/*} == "$coop_state/line" && -f $COOP_TICKET ]] || return 1
+  sweep "$COOP_TICKET" && ((${#coop_live[@]})) && read_ticket "$COOP_TICKET"
+}
+
+if inside; then
+  # Waiting for more while holding some could deadlock, so it never does.
+  coop_slots=$coop_its_slots
+  if is_count "${COOP_SLOTS-}" && ((COOP_SLOTS < coop_slots)); then coop_slots=$COOP_SLOTS; fi
+  if ((coop_wanted && coop_wanted < coop_slots)); then coop_slots=$coop_wanted; fi
+  read_total
+  export COOP_SLOTS=$coop_slots COOP_TOTAL=$coop_total
+  exec -- "$@"
+fi
+
+coop_command=$(printf '%q ' "$@")
+coop_command=${coop_command% }
+((${#coop_command} <= 200)) || coop_command="${coop_command:0:197}..."
+trap leave EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if wait_turn; then
+  export COOP_TICKET=$coop_ticket
+else
+  leave
+  unset COOP_TICKET
+  read_total
+  coop_slots=$((coop_wanted && coop_wanted < coop_total ? coop_wanted : coop_total))
+  say "warning: can't keep a line in $coop_state; running without waiting"
+fi
+export COOP_SLOTS=$coop_slots COOP_TOTAL=$coop_total
+exec -- "$@"
