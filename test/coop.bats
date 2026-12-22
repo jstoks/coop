@@ -67,6 +67,29 @@ is_sleep() { [[ $(ps -o command= -p "$1") == "sleep 300" ]]; }
   [ "$output" = 10/10 ]
 }
 
+@test "-p takes a part of the slots, rounded down but at least one" {
+  for part in 1:10 2:5 3:3 4:2 10:1 11:1; do
+    run "$coop" -p "${part%:*}" sh -c 'echo $COOP_SLOTS/$COOP_TOTAL'
+    [ "$output" = "${part#*:}/10" ]
+  done
+  run "$coop" -p2 sh -c 'echo $COOP_SLOTS'
+  [ "$output" = 5 ]
+  slots 8
+  run "$coop" --part 2 sh -c 'echo $COOP_SLOTS'
+  [ "$output" = 4 ]
+}
+
+@test "commands that take a third run three at a time" {
+  hold -p 3
+  hold -p 3
+  hold -p 3
+  "$coop" -p 3 touch ran 2>err 3>&- &
+  is_waiting err
+  [ ! -e ran ]
+  kill "$HOLDER"
+  eventually test -e ran
+}
+
 @test "the slots default to the cores, also when the config is nonsense" {
   rm "$XDG_CONFIG_HOME/coop/slots"
   cores=$(getconf _NPROCESSORS_ONLN)
@@ -200,6 +223,10 @@ is_sleep() { [[ $(ps -o command= -p "$1") == "sleep 300" ]]; }
   [ "$output" = 4 ]
   run "$coop" -n 4 "$coop" -n 2 "$coop" sh -c 'echo $COOP_SLOTS'
   [ "$output" = 2 ]
+  run "$coop" -n 4 "$coop" -p 2 sh -c 'echo $COOP_SLOTS'
+  [ "$output" = 4 ]
+  run "$coop" -n 4 "$coop" -p 5 sh -c 'echo $COOP_SLOTS'
+  [ "$output" = 2 ]
 }
 
 @test "a nested coop doesn't wait behind others, or give the slots up" {
@@ -285,7 +312,7 @@ is_sleep() { [[ $(ps -o command= -p "$1") == "sleep 300" ]]; }
 }
 
 @test "bad usage exits 2" {
-  for args in "" "-n" "-n 0 true" "-n x true" "-n0 true" "--nope true" "--status true"; do
+  for args in "" "-n" "-n 0 true" "-n x true" "-n0 true" "-p" "-p 0 true" "-p x true" "-p0 true" "-n 2 -p 2 true" "--nope true" "--status true"; do
     run "$coop" $args
     [ "$status" -eq 2 ]
   done

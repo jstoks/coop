@@ -6,11 +6,16 @@ running at once.
 ```sh
 coop mix test          # wait until nothing else is running, then go alone
 coop -n 3 mix test     # share: with 10 slots, up to three of these at once
+coop -p 2 mix test     # share: take half the slots, however many there are
 coop --status          # who's running, who's waiting
 ```
 
 There's a fixed number of slots. A command waits, first come, first served, until
-the ones it asks for are free. Without `-n` it asks for all of them.
+the ones it asks for are free. Without `-n` or `-p` it asks for all of them.
+
+`-p N` takes 1/N of the slots, rounded down but at least one, so N such commands
+fit at once when there are N slots or more. It's always a part of the total, also
+inside another coop.
 
 What a slot means is up to each script. coop doesn't limit the CPU a command
 uses, and it only knows about commands that are run through it.

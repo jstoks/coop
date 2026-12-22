@@ -5,7 +5,7 @@ set -u
 
 usage() {
   cat <<'EOF'
-Usage: coop [-n SLOTS] [--] command [args...]
+Usage: coop [-n SLOTS | -p PART] [--] command [args...]
        coop --status
        coop --help
 
@@ -13,13 +13,16 @@ Waits in line, then runs the command. Everyone on this machine who wraps their
 heavy commands in coop takes turns, first come, first served.
 
 There's a fixed number of slots, and a command waits until the ones it asks for
-are free. Without -n it asks for all of them, so it runs alone. What a slot
-means is up to you: coop doesn't limit the CPU a command uses.
+are free. Without -n or -p it asks for all of them, so it runs alone. What a
+slot means is up to you: coop doesn't limit the CPU a command uses.
 
   coop mix test          wait until nothing else is running, then go alone
   coop -n 3 mix test     share: with 10 slots, up to three of these at once
+  coop -p 2 mix test     share: take half the slots, however many there are
 
   -n, --slots N   take N slots. More than there are means all of them
+  -p, --part N    take 1/N of the slots: 1 is all, 2 half, 3 a third. Rounds
+                  down, but never below one slot
   --status        show what's running and what's waiting
   -h, --help      show this help
 
@@ -68,6 +71,18 @@ read_total() {
     is_count "$coop_cores" || coop_cores=4
   fi
   coop_total=$coop_cores
+}
+
+# Sets coop_total, and coop_slots to how many of them this command asks for.
+read_slots() {
+  read_total
+  coop_slots=$coop_total
+  if ((coop_part)); then
+    coop_slots=$((coop_total / coop_part))
+    ((coop_slots)) || coop_slots=1
+  elif ((coop_wanted && coop_wanted < coop_total)); then
+    coop_slots=$coop_wanted
+  fi
 }
 
 # Prints "PID START" for each of the PIDs that's alive. The start tells a process
@@ -194,8 +209,7 @@ wait_turn() {
   coop_start=$(processes $$)
   coop_start=${coop_start#* }
   [[ -n $coop_start ]] || return 1
-  read_total
-  coop_slots=$((coop_wanted && coop_wanted < coop_total ? coop_wanted : coop_total))
+  read_slots
   take_ticket || return 1
   while :; do
     # Someone cleared the folder.
@@ -258,7 +272,7 @@ coop_state=${XDG_STATE_HOME:-${HOME-}/.local/state}/coop
 coop_config=${XDG_CONFIG_HOME:-${HOME-}/.config}/coop/slots
 coop_ticket="" coop_live=()
 
-coop_wanted=0 # all of them
+coop_wanted=0 coop_part=0 # neither: all of them
 while (($#)); do
   case $1 in
     -h | --help) usage; exit 0 ;;
@@ -276,12 +290,22 @@ while (($#)); do
       is_count "${1#-n}" || bad_usage "-n takes a number of slots, 1 or more"
       coop_wanted=${1#-n}
       ;;
+    -p | --part)
+      is_count "${2-}" || bad_usage "$1 takes a number, 1 or more: 2 is half the slots"
+      coop_part=$2
+      shift
+      ;;
+    -p*)
+      is_count "${1#-p}" || bad_usage "-p takes a number, 1 or more: 2 is half the slots"
+      coop_part=${1#-p}
+      ;;
     --) shift; break ;;
     -*) bad_usage "no such option: $1" ;;
     *) break ;;
   esac
   shift
 done
+((!coop_wanted || !coop_part)) || bad_usage "-n and -p don't combine"
 (($#)) || bad_usage "which command?"
 # Now, and not after an hour in line.
 type -P -- "$1" >/dev/null || { say "$1: command not found"; exit 127; }
@@ -295,10 +319,9 @@ inside() {
 
 if inside; then
   # Waiting for more while holding some could deadlock, so it never does.
-  coop_slots=$coop_its_slots
+  read_slots
+  if ((coop_its_slots < coop_slots)); then coop_slots=$coop_its_slots; fi
   if is_count "${COOP_SLOTS-}" && ((COOP_SLOTS < coop_slots)); then coop_slots=$COOP_SLOTS; fi
-  if ((coop_wanted && coop_wanted < coop_slots)); then coop_slots=$coop_wanted; fi
-  read_total
   export COOP_SLOTS=$coop_slots COOP_TOTAL=$coop_total
   exec -- "$@"
 fi
@@ -315,8 +338,7 @@ if wait_turn; then
 else
   leave
   unset COOP_TICKET
-  read_total
-  coop_slots=$((coop_wanted && coop_wanted < coop_total ? coop_wanted : coop_total))
+  read_slots
   say "warning: can't keep a line in $coop_state; running without waiting"
 fi
 export COOP_SLOTS=$coop_slots COOP_TOTAL=$coop_total
